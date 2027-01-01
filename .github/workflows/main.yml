@@ -3,7 +3,7 @@ name: Build chesscheat APK
 on:
   workflow_dispatch:
   push:
-    branches: [ main, master ]
+    branches: [main, master]
 
 permissions:
   contents: read
@@ -12,99 +12,46 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
+      - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Locate Android SDK
-        shell: bash
-        run: |
-          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          if [ ! -d "$SDK_ROOT" ]; then
-            echo "Android SDK directory not found: $SDK_ROOT" >&2
-            exit 1
-          fi
-          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -type f -name sdkmanager 2>/dev/null | sort -V | tail -n 1)"
-          if [ -z "$SDKMANAGER" ]; then
-            echo "sdkmanager was not found under $SDK_ROOT/cmdline-tools" >&2
-            exit 1
-          fi
-          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
-          echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
-          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
-
-      - name: Install Android SDK packages
-        shell: bash
-        run: |
-          yes | sdkmanager --sdk_root="$ANDROID_HOME" --licenses >/dev/null || true
-          sdkmanager --sdk_root="$ANDROID_HOME" \
-            'platform-tools' \
-            'platforms;android-35' \
-            'build-tools;35.0.0'
-
-      - name: Set up Gradle 8.9
-        uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
 
-      - name: Extract uploaded project archives
-        shell: bash
-        run: |
-          shopt -s globstar nullglob
-          archives=("$GITHUB_WORKSPACE"/**/*.zip)
-          if [ ${#archives[@]} -gt 0 ]; then
-            for archive in "${archives[@]}"; do
-              case "$archive" in */.git/*|*/.gradle/*) continue ;; esac
-              echo "Extracting: $archive"
-              unzip -oq "$archive" -d "$GITHUB_WORKSPACE"
-            done
-          else
-            echo "No ZIP archives found; checking files already present in the repository."
-          fi
-
-      - name: Find project directory
+      - name: Locate project (unzip if needed)
         id: project
         shell: bash
         run: |
-          SETTINGS_FILE="$(find "$GITHUB_WORKSPACE" -type f -name settings.gradle.kts \
-            -not -path '*/.gradle/*' -not -path '*/build/*' -print -quit)"
-          if [ -z "$SETTINGS_FILE" ]; then
-            echo "No settings.gradle.kts found anywhere under $GITHUB_WORKSPACE" >&2
-            echo "Repository files:" >&2
-            find "$GITHUB_WORKSPACE" -maxdepth 5 -type f | sort >&2
-            exit 1
+          find_settings() { find "$1" -name settings.gradle.kts -not -path '*/build/*' -print -quit; }
+          SETTINGS="$(find_settings .)"
+          if [ -z "$SETTINGS" ]; then
+            shopt -s nullglob
+            zips=(*.zip)
+            if [ ${#zips[@]} -ne 1 ]; then
+              echo "Expected exactly one zip in the repo root, found ${#zips[@]}" >&2
+              exit 1
+            fi
+            unzip -q "${zips[0]}" -d unzipped
+            SETTINGS="$(find_settings unzipped)"
           fi
-          PROJECT_DIR="$(dirname "$SETTINGS_FILE")"
-          APK_PATH="$PROJECT_DIR/app/build/outputs/apk/debug/app-debug.apk"
-          echo "dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
-          echo "apk=$APK_PATH" >> "$GITHUB_OUTPUT"
-          echo "Project directory: $PROJECT_DIR"
-          echo "APK output: $APK_PATH"
+          [ -n "$SETTINGS" ] || { echo "settings.gradle.kts not found" >&2; exit 1; }
+          echo "dir=$(dirname "$SETTINGS")" >> "$GITHUB_OUTPUT"
+
+      - name: Install SDK packages
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-35' 'build-tools;35.0.0'
 
       - name: Build debug APK
         working-directory: ${{ steps.project.outputs.dir }}
         run: gradle --no-daemon assembleDebug
 
-      - name: Verify APK
-        shell: bash
-        run: |
-          APK="${{ steps.project.outputs.apk }}"
-          if [ ! -s "$APK" ]; then
-            echo "Gradle finished but APK is missing or empty: $APK" >&2
-            find "$(dirname "${{ steps.project.outputs.dir }}")" -path '*/build/outputs/apk/*' -type f -print >&2 || true
-            exit 1
-          fi
-          ls -lh "$APK"
-
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
           name: chesscheat-debug-apk
-          path: ${{ steps.project.outputs.apk }}
+          path: ${{ steps.project.outputs.dir }}/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
